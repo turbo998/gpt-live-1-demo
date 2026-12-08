@@ -51,3 +51,35 @@ test('new configurations allow native search without extra search credentials',(
  assert.ok(!JSON.stringify(publicSettings(s)).includes('synthetic-retired-search-key'));
  assert.equal(backendConnection(s).search,undefined);
 });
+
+test('backend exposes retail voice tools with human-approval instructions and executes draft_replenishment_proposal safely',async()=>{
+ const events=[];
+ let round=0;
+ const answer=await runBackend({
+  backend,
+  config:{...config,webSearch:false,retailBridgeUrl:''},
+  history:[{role:'user',text:'Draft replenishment for SKU-OAT-1L, 12 cases'}],
+  onTool:e=>events.push(e),
+  request:async(_b,p)=>{
+   round++;
+   if(round===1){
+    const names=p.tools.map(t=>t.name);
+    for(const expected of ['inspect_store_shelf','query_external_retail_signals','query_cross_org_inventory','draft_replenishment_proposal']){
+     assert.ok(names.includes(expected),`missing tool ${expected}`);
+    }
+    assert.match(p.instructions,/Advice never replaces your approval/);
+    return {output:[{type:'function_call',call_id:'call_retail_1',name:'draft_replenishment_proposal',arguments:JSON.stringify({sku_id:'SKU-OAT-1L',quantity_cases:12,destination_store:null,simulate_recall:false})}]};
+   }
+   const toolOutput=p.input.find(item=>item.type==='function_call_output'&&item.call_id==='call_retail_1');
+   assert.ok(toolOutput);
+   const parsed=JSON.parse(toolOutput.output);
+   assert.equal(parsed.status,'DRAFT_PENDING_HUMAN_APPROVAL');
+   assert.equal(parsed.approval_required,true);
+   assert.equal(parsed.write_executed,false);
+   return {output:[message('Draft ready for human approval in Store Agent / AP2.')]};
+  },
+ });
+ assert.match(answer,/human approval/);
+ assert.equal(events.at(-1).name,'draft_replenishment_proposal');
+ assert.equal(events.at(-1).status,'completed');
+});

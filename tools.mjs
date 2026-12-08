@@ -1,8 +1,15 @@
+import { createHash } from 'node:crypto';
+
 const DEFAULT_TIME_ZONE = 'UTC';
 const DEFAULT_FORECAST_DAYS = 3;
 const WEATHER_TIMEOUT_MS = 12_000;
+const RETAIL_BRIDGE_TIMEOUT_MS = 10_000;
 const MAX_LOCATION_LENGTH = 160;
 const MAX_EXPRESSION_LENGTH = 256;
+const RETAIL_STORE_ID = 'demo-store-014';
+const RETAIL_SCENARIO_REVISION = 'demo-store-014-rev-2026-09-20-01';
+const EVIDENCE_FRESHNESS_TTL_SECONDS = 900;
+const APPROVAL_BOUNDARY_NOTE = 'Advice never replaces your approval';
 
 const GEOCODING_ENDPOINT = 'https://geocoding-api.open-meteo.com/v1/search';
 const FORECAST_ENDPOINT = 'https://api.open-meteo.com/v1/forecast';
@@ -44,6 +51,71 @@ const TOOL_NAMES = new Set([
   'calculate',
   'lookup_beverage_menu',
   'preview_service_order',
+  'inspect_store_shelf',
+  'query_external_retail_signals',
+  'query_cross_org_inventory',
+  'draft_replenishment_proposal',
+]);
+
+const RETAIL_STORE_CATALOG = Object.freeze([
+  {
+    sku_id: 'SKU-OAT-1L',
+    sku_name: 'Oat Drink 1L',
+    aliases: ['oat drink 1l', 'oat drink', 'oat', 'sku-oat-1l', 'a3', '燕麦奶', '燕麦饮'],
+    shelf_id: 'A3',
+    aisle: 'Aisle 3 - Plant Beverages',
+    default_scenario: 'normal',
+    on_shelf_units: 6,
+    par_level_units: 24,
+    backroom_units: 18,
+    esl_status: 'online',
+    esl_price_cny: 18.5,
+    units_per_case: 12,
+    eventhouse_oos_signals: [
+      { store_id: RETAIL_STORE_ID, shelf_id: 'A3', signal: 'low_stock_watch', on_shelf_units: 6, par_level_units: 24 },
+    ],
+    dc_available_cases: 48,
+    nearby_stores: [
+      { store_id: 'demo-store-019', distance_km: 2.3, on_hand_cases: 11 },
+      { store_id: 'demo-store-027', distance_km: 4.1, on_hand_cases: 7 },
+    ],
+    authorized_atp_cases: 140,
+    alternate_depot_eta_hours: 14,
+    supplier_unit_cost_cny: 88.0,
+    rival_retailer_allocations: [
+      { account_code: 'PARTNER-B', reserved_cases: 60 },
+      { account_code: 'PARTNER-C', reserved_cases: 45 },
+    ],
+  },
+  {
+    sku_id: 'SKU-SPK-500',
+    sku_name: 'Sparkling Water 500ml',
+    aliases: ['sparkling water 500ml', 'sparkling water', 'sparkling', 'sku-spk-500', 'a2', '气泡水', '苏打水'],
+    shelf_id: 'A2',
+    aisle: 'Aisle 2 - Cold Drinks',
+    default_scenario: 'no_stock',
+    on_shelf_units: 0,
+    par_level_units: 36,
+    backroom_units: 0,
+    esl_status: 'oos_alert',
+    esl_price_cny: 6.0,
+    units_per_case: 24,
+    eventhouse_oos_signals: [
+      { store_id: RETAIL_STORE_ID, shelf_id: 'A2', signal: 'critical_oos', on_shelf_units: 0, par_level_units: 36 },
+    ],
+    dc_available_cases: 12,
+    nearby_stores: [
+      { store_id: 'demo-store-019', distance_km: 2.3, on_hand_cases: 4 },
+      { store_id: 'demo-store-027', distance_km: 4.1, on_hand_cases: 2 },
+    ],
+    authorized_atp_cases: 95,
+    alternate_depot_eta_hours: 8,
+    supplier_unit_cost_cny: 42.5,
+    rival_retailer_allocations: [
+      { account_code: 'PARTNER-B', reserved_cases: 80 },
+      { account_code: 'PARTNER-C', reserved_cases: 35 },
+    ],
+  },
 ]);
 
 const BEVERAGE_CATALOG = Object.freeze([
@@ -173,6 +245,10 @@ const nullableString = {
   type: ['string', 'null'],
 };
 
+const nullableBoolean = {
+  type: ['boolean', 'null'],
+};
+
 export const toolDefinitions = [
   {
     type: 'function',
@@ -245,6 +321,69 @@ export const toolDefinitions = [
         notes: nullableString,
       },
       required: ['scenario', 'item_name', 'quantity', 'notes'],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
+  {
+    type: 'function',
+    name: 'inspect_store_shelf',
+    description: '只读巡检单店（Store Agent）3D 货架、电子价签（ESL）与 900 秒证据新鲜度状态，对应 Observe -> Review -> Assign -> Verify 流程；不执行改价或审批写入。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sku_or_shelf: nullableString,
+        scenario: { type: ['string', 'null'], enum: ['normal', 'stale', 'no_stock', null] },
+      },
+      required: ['sku_or_shelf', 'scenario'],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
+  {
+    type: 'function',
+    name: 'query_external_retail_signals',
+    description: '只读查询 Microsoft Web IQ 外部公开实时零售信号（当地天气热浪、周边活动、公开食品安全召回、公开道路与物流中断）；严禁用于查询内部仓库或供应商库存。',
+    parameters: {
+      type: 'object',
+      properties: {
+        location: nullableString,
+        sku_name: nullableString,
+        simulate_recall: nullableBoolean,
+      },
+      required: ['location', 'sku_name', 'simulate_recall'],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
+  {
+    type: 'function',
+    name: 'query_cross_org_inventory',
+    description: '只读查询跨组织库存：零售商侧 Microsoft Fabric（Eventhouse 缺货遥测、区域配送中心与周边门店库存）与供应商侧 Azure Databricks（Unity Catalog Delta Sharing 脱敏授权 ATP 与备用仓 ETA）。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sku_id: nullableString,
+        viewer_role: { type: ['string', 'null'], enum: ['retailer_partner', 'supplier_ops', null] },
+      },
+      required: ['sku_id', 'viewer_role'],
+      additionalProperties: false,
+    },
+    strict: true,
+  },
+  {
+    type: 'function',
+    name: 'draft_replenishment_proposal',
+    description: '仅生成待人工审批的补货建议草稿（approval_required=true, write_executed=false），附带 scenario_revision 与确定性 action_hash；严禁执行采购下单、付款、改价或最终审批，遇到食品安全召回触发 AP2 熔断阻止。',
+    parameters: {
+      type: 'object',
+      properties: {
+        sku_id: { type: 'string', minLength: 1, maxLength: 64 },
+        quantity_cases: { type: 'integer', minimum: 1, maximum: 5000 },
+        destination_store: nullableString,
+        simulate_recall: nullableBoolean,
+      },
+      required: ['sku_id', 'quantity_cases', 'destination_store', 'simulate_recall'],
       additionalProperties: false,
     },
     strict: true,
@@ -1066,6 +1205,432 @@ function previewServiceOrder(args) {
   };
 }
 
+function validateRetailArgs(name, args, schema) {
+  if (!isPlainObject(args)) {
+    return { error: errorResult('invalid_arguments', `${name} 的参数必须是 JSON 对象。`) };
+  }
+  const allowed = Object.keys(schema);
+  const unknown = Object.keys(args).filter((key) => !allowed.includes(key));
+  if (unknown.length > 0) {
+    return { error: errorResult('invalid_arguments', `${name} 包含未知参数：${unknown.join('、')}。`) };
+  }
+  const normalized = {};
+  const forwarded = {};
+  for (const [field, spec] of Object.entries(schema)) {
+    const raw = Object.prototype.hasOwnProperty.call(args, field) ? args[field] : null;
+    if (raw === undefined || raw === null) {
+      if (spec.required) {
+        return { error: errorResult('invalid_arguments', `${name} 缺少必需参数：${field}。`) };
+      }
+      normalized[field] = null;
+      continue;
+    }
+    if (spec.type === 'string') {
+      if (typeof raw !== 'string') {
+        return { error: errorResult('invalid_arguments', `${field} 必须是字符串${spec.required ? '' : '或 null'}。`) };
+      }
+      const trimmed = raw.trim();
+      if (trimmed.length === 0) {
+        return { error: errorResult('invalid_arguments', `${field} 不能为空字符串。`) };
+      }
+      if (trimmed.length > spec.maxLength) {
+        return { error: errorResult('invalid_arguments', `${field} 超过 ${spec.maxLength} 个字符。`) };
+      }
+      if (spec.enum && !spec.enum.includes(trimmed)) {
+        return { error: errorResult('invalid_arguments', `${field} 必须是 ${spec.enum.join(' / ')} 之一。`) };
+      }
+      normalized[field] = trimmed;
+      forwarded[field] = trimmed;
+    } else if (spec.type === 'boolean') {
+      if (typeof raw !== 'boolean') {
+        return { error: errorResult('invalid_arguments', `${field} 必须是布尔值或 null。`) };
+      }
+      normalized[field] = raw;
+      forwarded[field] = raw;
+    } else if (spec.type === 'integer') {
+      if (!Number.isInteger(raw) || raw < spec.min || raw > spec.max) {
+        return { error: errorResult('invalid_arguments', `${field} 必须是 ${spec.min} 到 ${spec.max} 之间的整数。`) };
+      }
+      normalized[field] = raw;
+      forwarded[field] = raw;
+    }
+  }
+  return { normalized, forwarded };
+}
+
+function resolveRetailBridgeEndpoint(context) {
+  const raw = context.retailBridgeUrl !== undefined ? context.retailBridgeUrl : process.env.RETAIL_BRIDGE_URL;
+  if (raw === undefined || raw === null) return { configured: false, endpoint: null };
+  if (typeof raw !== 'string') {
+    return { configured: true, error: errorResult('unsafe_retail_bridge_url', 'RETAIL_BRIDGE_URL 必须是有效的本地 http 或 https 地址。') };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { configured: false, endpoint: null };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { configured: true, error: errorResult('unsafe_retail_bridge_url', 'RETAIL_BRIDGE_URL 格式无效。') };
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { configured: true, error: errorResult('unsafe_retail_bridge_url', 'RETAIL_BRIDGE_URL 仅支持不含凭据或查询参数的 http(s) 地址。') };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
+  if (parsed.protocol === 'http:' && !isLoopback) {
+    return { configured: true, error: errorResult('unsafe_retail_bridge_url', '非本机地址的 RETAIL_BRIDGE_URL 必须使用 https。') };
+  }
+  const basePath = parsed.pathname.replace(/\/+$/u, '');
+  return {
+    configured: true,
+    endpoint: `${parsed.origin}${basePath}/api/retail-bridge/voice-tool`,
+  };
+}
+
+async function forwardToRetailBridge(tool, forwardedArgs, context) {
+  const resolved = resolveRetailBridgeEndpoint(context);
+  if (!resolved.configured) return null;
+  if (resolved.error) return resolved.error;
+  if (context.signal?.aborted) return errorResult('aborted', '零售桥接请求已取消。');
+
+  const fetchImpl = getFetch(context);
+  if (!fetchImpl) return errorResult('retail_bridge_unavailable', '当前 Node.js 没有可用的 fetch。');
+
+  const timeoutMs = Number.isInteger(context.retailBridgeTimeoutMs) && context.retailBridgeTimeoutMs > 0
+    ? context.retailBridgeTimeoutMs
+    : RETAIL_BRIDGE_TIMEOUT_MS;
+  const timeout = makeCombinedTimeoutSignal(context.signal, timeoutMs);
+  try {
+    const response = await fetchImpl(resolved.endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({ tool, arguments: forwardedArgs }),
+      redirect: 'error',
+      signal: timeout.signal,
+    });
+    if (!response || !response.ok) {
+      const status = response && Number.isFinite(response.status) ? response.status : undefined;
+      return errorResult('retail_bridge_http_error', `零售桥接服务返回了${status ? ` HTTP ${status}` : '错误响应'}。`);
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      return errorResult('retail_bridge_invalid_response', '零售桥接服务返回的内容不是有效 JSON。');
+    }
+    if (!isPlainObject(payload)) {
+      return errorResult('retail_bridge_invalid_response', '零售桥接服务响应必须是 JSON 对象。');
+    }
+    if (payload.write_executed === true) {
+      return errorResult('write_fence_violation', '零售桥接响应违反只读/仅草稿写围栏约束（write_executed 必须为 false）。');
+    }
+    if (tool === 'draft_replenishment_proposal' && payload.ok !== false && payload.approval_required === false) {
+      return errorResult('write_fence_violation', '补货草稿违反人工审批约束（approval_required 必须为 true）。');
+    }
+    return payload;
+  } catch (error) {
+    if (context.signal?.aborted) return errorResult('aborted', '零售桥接请求已取消。');
+    if (timeout.timedOut()) return errorResult('retail_bridge_timeout', '零售桥接服务请求超时。');
+    const message = error instanceof Error && error.message ? error.message : '网络请求失败';
+    return errorResult('retail_bridge_fetch_failed', `零售桥接服务请求失败：${message}`);
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+function resolveRetailSku(query, fallbackScenario = null) {
+  if (typeof query === 'string' && query.trim()) {
+    const lowered = query.trim().toLowerCase();
+    for (const sku of RETAIL_STORE_CATALOG) {
+      if (
+        sku.sku_id.toLowerCase() === lowered
+        || sku.sku_name.toLowerCase() === lowered
+        || sku.shelf_id.toLowerCase() === lowered
+        || sku.aliases.some((alias) => lowered === alias || lowered.includes(alias) || alias.includes(lowered))
+      ) {
+        return sku;
+      }
+    }
+  }
+  if (fallbackScenario === 'no_stock') return RETAIL_STORE_CATALOG[1];
+  return RETAIL_STORE_CATALOG[0];
+}
+
+async function inspectStoreShelf(args, context) {
+  const parsed = validateRetailArgs('inspect_store_shelf', args, {
+    sku_or_shelf: { type: 'string', required: false, maxLength: 120 },
+    scenario: { type: 'string', required: false, maxLength: 20, enum: ['normal', 'stale', 'no_stock'] },
+  });
+  if (parsed.error) return parsed.error;
+
+  const bridged = await forwardToRetailBridge('inspect_store_shelf', parsed.forwarded, context);
+  if (bridged) return bridged;
+
+  const sku = resolveRetailSku(parsed.normalized.sku_or_shelf, parsed.normalized.scenario);
+  const scenario = parsed.normalized.scenario ?? sku.default_scenario;
+  const isStale = scenario === 'stale';
+  const isNoStock = scenario === 'no_stock';
+
+  const onShelfUnits = isNoStock ? 0 : (sku.on_shelf_units > 0 ? sku.on_shelf_units : 6);
+  const backroomUnits = isNoStock ? 0 : (sku.backroom_units > 0 ? sku.backroom_units : 18);
+  const evidenceAgeSeconds = isStale ? 1260 : (isNoStock ? 180 : 120);
+  const evidenceFresh = evidenceAgeSeconds <= EVIDENCE_FRESHNESS_TTL_SECONDS;
+  const eslStatus = isNoStock ? 'oos_alert' : (isStale ? 'verify_required' : 'online');
+  const shelfStatus = isNoStock ? 'out_of_stock' : (isStale ? 'evidence_stale' : 'low_stock_normal');
+  const actionGate = isStale
+    ? 'REOBSERVE_BEFORE_ASSIGN'
+    : (isNoStock ? 'CHECK_FABRIC_AND_SUPPLIER_DATABRICKS' : 'REVIEW_RESTOCK_OR_REPLENISHMENT_DRAFT');
+
+  return {
+    ok: true,
+    mode: 'offline_fixture',
+    domain: 'store_agent',
+    store_id: RETAIL_STORE_ID,
+    scenario,
+    scenario_revision: RETAIL_SCENARIO_REVISION,
+    workflow: 'Observe -> Review -> Assign -> Verify',
+    shelf: {
+      shelf_id: sku.shelf_id,
+      aisle: sku.aisle,
+      sku_id: sku.sku_id,
+      sku_name: sku.sku_name,
+      on_shelf_units: onShelfUnits,
+      par_level_units: sku.par_level_units,
+      backroom_units: backroomUnits,
+      shelf_status: shelfStatus,
+    },
+    esl: {
+      status: eslStatus,
+      price_cny: sku.esl_price_cny,
+      price_write_allowed: false,
+    },
+    evidence: {
+      age_seconds: evidenceAgeSeconds,
+      freshness_ttl_seconds: EVIDENCE_FRESHNESS_TTL_SECONDS,
+      fresh: evidenceFresh,
+      status: evidenceFresh ? 'fresh' : 'stale_requires_reobserve',
+    },
+    action_gate: actionGate,
+    read_only: true,
+    write_executed: false,
+    approval_boundary: APPROVAL_BOUNDARY_NOTE,
+  };
+}
+
+async function queryExternalRetailSignals(args, context) {
+  const parsed = validateRetailArgs('query_external_retail_signals', args, {
+    location: { type: 'string', required: false, maxLength: MAX_LOCATION_LENGTH },
+    sku_name: { type: 'string', required: false, maxLength: 120 },
+    simulate_recall: { type: 'boolean', required: false },
+  });
+  if (parsed.error) return parsed.error;
+
+  const bridged = await forwardToRetailBridge('query_external_retail_signals', parsed.forwarded, context);
+  if (bridged) return bridged;
+
+  const location = parsed.normalized.location
+    ?? (typeof context.city === 'string' && context.city.trim() ? context.city.trim() : 'Shanghai');
+  const skuName = parsed.normalized.sku_name ?? RETAIL_STORE_CATALOG[0].sku_name;
+  const simulateRecall = parsed.normalized.simulate_recall === true;
+
+  return {
+    ok: true,
+    mode: 'offline_fixture',
+    provider: 'Microsoft Web IQ',
+    scope: 'external_public_web_only',
+    location,
+    sku_name: skuName,
+    status: simulateRecall ? 'BLOCKED_BY_AP2_RECALL_BREAKER' : 'CLEAR',
+    signals: {
+      weather: {
+        condition: 'Heatwave advisory (36C)',
+        demand_impact: 'elevated_cold_beverage_demand',
+      },
+      local_events: [
+        {
+          name: 'Weekend Riverfront Expo & Marathon',
+          distance_km: 1.4,
+          expected_foot_traffic: 'high',
+        },
+      ],
+      public_logistics: {
+        status: 'minor_arterial_delay',
+        note: 'Eastbound urban ring road construction adds approximately 25 minutes for morning deliveries.',
+      },
+      food_safety_recall: simulateRecall
+        ? {
+            active_recall: true,
+            severity: 'critical',
+            recall_notice_id: 'WEB-IQ-RECALL-2026-014',
+            affected_item: skuName,
+            summary: 'Public food-safety recall notice detected for this item; halt replenishment immediately.',
+          }
+        : {
+            active_recall: false,
+            severity: 'none',
+            recall_notice_id: null,
+            affected_item: null,
+            summary: 'No active public food-safety recall detected.',
+          },
+    },
+    ap2_circuit_breaker: simulateRecall
+      ? {
+          triggered: true,
+          status: 'BLOCKED_BY_AP2_RECALL_BREAKER',
+          reason: 'Public food-safety recall detected via Microsoft Web IQ; AP2 recall breaker blocks replenishment.',
+        }
+      : {
+          triggered: false,
+          status: 'CLEAR',
+          reason: 'No public food-safety recall blocker.',
+        },
+    read_only: true,
+    write_executed: false,
+  };
+}
+
+async function queryCrossOrgInventory(args, context) {
+  const parsed = validateRetailArgs('query_cross_org_inventory', args, {
+    sku_id: { type: 'string', required: false, maxLength: 64 },
+    viewer_role: { type: 'string', required: false, maxLength: 32, enum: ['retailer_partner', 'supplier_ops'] },
+  });
+  if (parsed.error) return parsed.error;
+
+  const bridged = await forwardToRetailBridge('query_cross_org_inventory', parsed.forwarded, context);
+  if (bridged) return bridged;
+
+  const sku = resolveRetailSku(parsed.normalized.sku_id);
+  const viewerRole = parsed.normalized.viewer_role ?? 'retailer_partner';
+  const isSupplierOps = viewerRole === 'supplier_ops';
+
+  const supplierDatabricks = {
+    platform: 'Azure Databricks',
+    role: 'supplier_data_warehouse',
+    sharing_protocol: 'Unity Catalog Delta Sharing',
+    unity_catalog_masked: !isSupplierOps,
+    authorized_atp_cases: sku.authorized_atp_cases,
+    alternate_depot: {
+      depot_id: 'SUP-DEPOT-EAST-02',
+      eta_hours: sku.alternate_depot_eta_hours,
+    },
+  };
+
+  if (isSupplierOps) {
+    supplierDatabricks.supplier_unit_cost_cny = sku.supplier_unit_cost_cny;
+    supplierDatabricks.rival_retailer_allocations = sku.rival_retailer_allocations.map((entry) => ({ ...entry }));
+  }
+
+  return {
+    ok: true,
+    mode: 'offline_fixture',
+    store_id: RETAIL_STORE_ID,
+    sku_id: sku.sku_id,
+    sku_name: sku.sku_name,
+    viewer_role: viewerRole,
+    retailer_fabric: {
+      platform: 'Microsoft Fabric',
+      role: 'retailer_data_warehouse',
+      eventhouse_oos_signals: sku.eventhouse_oos_signals.map((entry) => ({ ...entry })),
+      regional_dc: {
+        dc_id: 'RDC-SH-EAST',
+        available_cases: sku.dc_available_cases,
+        eta_hours: 6,
+      },
+      nearby_stores: sku.nearby_stores.map((entry) => ({ ...entry })),
+    },
+    supplier_databricks: supplierDatabricks,
+    read_only: true,
+    write_executed: false,
+    approval_boundary: APPROVAL_BOUNDARY_NOTE,
+  };
+}
+
+function buildReplenishmentActionHash({ destinationStore, skuId, quantityCases, scenarioRevision, simulateRecall }) {
+  const canonical = JSON.stringify({
+    destination_store: destinationStore,
+    quantity_cases: quantityCases,
+    scenario_revision: scenarioRevision,
+    simulate_recall: simulateRecall,
+    sku_id: skuId,
+  });
+  return `sha256:${createHash('sha256').update(canonical).digest('hex')}`;
+}
+
+async function draftReplenishmentProposal(args, context) {
+  const parsed = validateRetailArgs('draft_replenishment_proposal', args, {
+    sku_id: { type: 'string', required: true, maxLength: 64 },
+    quantity_cases: { type: 'integer', required: true, min: 1, max: 5000 },
+    destination_store: { type: 'string', required: false, maxLength: 64 },
+    simulate_recall: { type: 'boolean', required: false },
+  });
+  if (parsed.error) return parsed.error;
+
+  const bridged = await forwardToRetailBridge('draft_replenishment_proposal', parsed.forwarded, context);
+  if (bridged) return bridged;
+
+  const matchedSku = resolveRetailSku(parsed.normalized.sku_id);
+  const canonicalSkuId = parsed.normalized.sku_id;
+  const quantityCases = parsed.normalized.quantity_cases;
+  const destinationStore = parsed.normalized.destination_store ?? RETAIL_STORE_ID;
+  const simulateRecall = parsed.normalized.simulate_recall === true;
+  const scenarioRevision = RETAIL_SCENARIO_REVISION;
+  const actionHash = buildReplenishmentActionHash({
+    destinationStore,
+    skuId: canonicalSkuId,
+    quantityCases,
+    scenarioRevision,
+    simulateRecall,
+  });
+
+  if (simulateRecall) {
+    return {
+      ok: true,
+      mode: 'offline_fixture',
+      status: 'BLOCKED_BY_AP2_RECALL_BREAKER',
+      ap2_policy_decision: 'BLOCKED_BY_AP2_RECALL_BREAKER',
+      can_submit_for_approval: false,
+      approval_required: true,
+      write_executed: false,
+      scenario_revision: scenarioRevision,
+      action_hash: actionHash,
+      proposal: {
+        destination_store: destinationStore,
+        sku_id: canonicalSkuId,
+        sku_name: matchedSku.sku_id.toLowerCase() === canonicalSkuId.toLowerCase() ? matchedSku.sku_name : canonicalSkuId,
+        quantity_cases: quantityCases,
+      },
+      blocked_reason: 'Public food-safety recall detected via Microsoft Web IQ; AP2 recall circuit breaker halts replenishment.',
+      spoken_confirmation_instruction: `${APPROVAL_BOUNDARY_NOTE}. Replenishment is blocked by the AP2 recall circuit breaker; no purchase order, payment, or ESL change was executed.`,
+    };
+  }
+
+  return {
+    ok: true,
+    mode: 'offline_fixture',
+    status: 'DRAFT_PENDING_HUMAN_APPROVAL',
+    ap2_policy_decision: 'ALLOW_DRAFT_FOR_HUMAN_REVIEW',
+    can_submit_for_approval: true,
+    approval_required: true,
+    write_executed: false,
+    scenario_revision: scenarioRevision,
+    action_hash: actionHash,
+    workflow_stage: 'Review -> Assign -> Verify',
+    proposal: {
+      destination_store: destinationStore,
+      sku_id: canonicalSkuId,
+      sku_name: matchedSku.sku_id.toLowerCase() === canonicalSkuId.toLowerCase() ? matchedSku.sku_name : canonicalSkuId,
+      quantity_cases: quantityCases,
+      recommended_source: quantityCases <= matchedSku.dc_available_cases
+        ? 'Retailer Fabric RDC-SH-EAST'
+        : 'Retailer Fabric RDC-SH-EAST + Supplier Databricks SUP-DEPOT-EAST-02 (Unity Catalog ATP)',
+    },
+    spoken_confirmation_instruction: `${APPROVAL_BOUNDARY_NOTE}. This is a draft replenishment proposal only—no purchase order, payment, task approval, or ESL price change was executed. Please review and explicitly approve it in Store Agent / AP2.`,
+  };
+}
+
 export async function executeTool(name, args, context = {
   timeZone: DEFAULT_TIME_ZONE,
   city: '',
@@ -1077,13 +1642,19 @@ export async function executeTool(name, args, context = {
   if (name === 'get_weather') return getWeather(args, ctx);
   if (name === 'lookup_beverage_menu') return lookupBeverageMenu(args);
   if (name === 'preview_service_order') return previewServiceOrder(args);
+  if (name === 'inspect_store_shelf') return inspectStoreShelf(args, ctx);
+  if (name === 'query_external_retail_signals') return queryExternalRetailSignals(args, ctx);
+  if (name === 'query_cross_org_inventory') return queryCrossOrgInventory(args, ctx);
+  if (name === 'draft_replenishment_proposal') return draftReplenishmentProposal(args, ctx);
   return calculate(args);
 }
 
 export const __internal = {
   buildGeocodingUrl,
   buildForecastUrl,
+  buildReplenishmentActionHash,
   chooseGeocodingCandidate,
   geocodingSearchTerm,
+  resolveRetailBridgeEndpoint,
   tokenize,
 };

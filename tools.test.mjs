@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import test from 'node:test';
 
 import { __internal, executeTool, toolDefinitions } from './tools.mjs';
@@ -10,6 +11,10 @@ test('tool definitions use strict Responses function schemas', () => {
     'calculate',
     'lookup_beverage_menu',
     'preview_service_order',
+    'inspect_store_shelf',
+    'query_external_retail_signals',
+    'query_cross_org_inventory',
+    'draft_replenishment_proposal',
   ]);
   for (const tool of toolDefinitions) {
     assert.equal(tool.type, 'function');
@@ -222,4 +227,204 @@ test('get_weather validates day bounds before any network request', async () => 
   const result = await executeTool('get_weather', { location: '上海', days: 8 }, { fetch });
   assert.equal(result.error.code, 'invalid_arguments');
   assert.equal(called, false);
+});
+
+test('inspect_store_shelf returns grounded demo-store-014 shelf, ESL, and 900s freshness states offline', async () => {
+  const normal = await executeTool('inspect_store_shelf', { sku_or_shelf: 'Oat Drink 1L', scenario: 'normal' }, { retailBridgeUrl: '' });
+  assert.equal(normal.ok, true);
+  assert.equal(normal.mode, 'offline_fixture');
+  assert.equal(normal.store_id, 'demo-store-014');
+  assert.equal(normal.shelf.shelf_id, 'A3');
+  assert.equal(normal.shelf.sku_name, 'Oat Drink 1L');
+  assert.equal(normal.evidence.freshness_ttl_seconds, 900);
+  assert.equal(normal.evidence.fresh, true);
+  assert.equal(normal.esl.price_write_allowed, false);
+  assert.equal(normal.read_only, true);
+  assert.equal(normal.write_executed, false);
+
+  const noStock = await executeTool('inspect_store_shelf', { sku_or_shelf: 'A2' }, { retailBridgeUrl: '' });
+  assert.equal(noStock.ok, true);
+  assert.equal(noStock.scenario, 'no_stock');
+  assert.equal(noStock.shelf.shelf_id, 'A2');
+  assert.equal(noStock.shelf.sku_name, 'Sparkling Water 500ml');
+  assert.equal(noStock.shelf.on_shelf_units, 0);
+  assert.equal(noStock.esl.status, 'oos_alert');
+  assert.equal(noStock.write_executed, false);
+
+  const stale = await executeTool('inspect_store_shelf', { sku_or_shelf: 'A3', scenario: 'stale' }, { retailBridgeUrl: '' });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.evidence.fresh, false);
+  assert.ok(stale.evidence.age_seconds > 900);
+  assert.equal(stale.action_gate, 'REOBSERVE_BEFORE_ASSIGN');
+});
+
+test('query_external_retail_signals enforces external-only Web IQ scope and AP2 recall circuit breaker', async () => {
+  const clear = await executeTool(
+    'query_external_retail_signals',
+    { location: 'Shanghai', sku_name: 'Oat Drink 1L', simulate_recall: false },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(clear.ok, true);
+  assert.equal(clear.provider, 'Microsoft Web IQ');
+  assert.equal(clear.scope, 'external_public_web_only');
+  assert.equal(clear.status, 'CLEAR');
+  assert.equal(clear.signals.food_safety_recall.active_recall, false);
+  assert.equal(clear.read_only, true);
+  assert.equal(clear.write_executed, false);
+  assert.ok(!JSON.stringify(clear).includes('authorized_atp_cases'));
+  assert.ok(!JSON.stringify(clear).includes('regional_dc'));
+
+  const recalled = await executeTool(
+    'query_external_retail_signals',
+    { location: 'Shanghai', sku_name: 'Oat Drink 1L', simulate_recall: true },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(recalled.ok, true);
+  assert.equal(recalled.scope, 'external_public_web_only');
+  assert.equal(recalled.status, 'BLOCKED_BY_AP2_RECALL_BREAKER');
+  assert.equal(recalled.ap2_circuit_breaker.triggered, true);
+  assert.equal(recalled.signals.food_safety_recall.active_recall, true);
+  assert.equal(recalled.write_executed, false);
+});
+
+test('query_cross_org_inventory separates Retailer Fabric and Supplier Databricks with strict retailer_partner masking', async () => {
+  const partnerView = await executeTool(
+    'query_cross_org_inventory',
+    { sku_id: 'SKU-SPK-500', viewer_role: 'retailer_partner' },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(partnerView.ok, true);
+  assert.equal(partnerView.retailer_fabric.platform, 'Microsoft Fabric');
+  assert.equal(partnerView.retailer_fabric.role, 'retailer_data_warehouse');
+  assert.equal(partnerView.supplier_databricks.platform, 'Azure Databricks');
+  assert.equal(partnerView.supplier_databricks.role, 'supplier_data_warehouse');
+  assert.equal(partnerView.supplier_databricks.unity_catalog_masked, true);
+  assert.equal(partnerView.supplier_databricks.authorized_atp_cases, 95);
+  assert.equal(partnerView.supplier_databricks.supplier_unit_cost_cny, undefined);
+  assert.equal(partnerView.supplier_databricks.rival_retailer_allocations, undefined);
+  assert.ok(!JSON.stringify(partnerView).includes('supplier_unit_cost'));
+  assert.ok(!JSON.stringify(partnerView).includes('rival'));
+  assert.equal(partnerView.read_only, true);
+  assert.equal(partnerView.write_executed, false);
+
+  const supplierView = await executeTool(
+    'query_cross_org_inventory',
+    { sku_id: 'SKU-SPK-500', viewer_role: 'supplier_ops' },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(supplierView.ok, true);
+  assert.equal(supplierView.supplier_databricks.unity_catalog_masked, false);
+  assert.equal(typeof supplierView.supplier_databricks.supplier_unit_cost_cny, 'number');
+  assert.ok(Array.isArray(supplierView.supplier_databricks.rival_retailer_allocations));
+  assert.equal(supplierView.write_executed, false);
+});
+
+test('draft_replenishment_proposal enforces hard write-fence, deterministic action_hash, and AP2 recall block', async () => {
+  const draftA = await executeTool(
+    'draft_replenishment_proposal',
+    { sku_id: 'SKU-OAT-1L', quantity_cases: 12, destination_store: null, simulate_recall: false },
+    { retailBridgeUrl: '' },
+  );
+  const draftB = await executeTool(
+    'draft_replenishment_proposal',
+    { sku_id: 'SKU-OAT-1L', quantity_cases: 12 },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(draftA.ok, true);
+  assert.equal(draftA.status, 'DRAFT_PENDING_HUMAN_APPROVAL');
+  assert.equal(draftA.approval_required, true);
+  assert.equal(draftA.write_executed, false);
+  assert.ok(draftA.scenario_revision);
+  assert.match(draftA.action_hash, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(draftA.action_hash, draftB.action_hash);
+  assert.match(draftA.spoken_confirmation_instruction, /Advice never replaces your approval/);
+
+  const blocked = await executeTool(
+    'draft_replenishment_proposal',
+    { sku_id: 'SKU-OAT-1L', quantity_cases: 12, simulate_recall: true },
+    { retailBridgeUrl: '' },
+  );
+  assert.equal(blocked.ok, true);
+  assert.equal(blocked.status, 'BLOCKED_BY_AP2_RECALL_BREAKER');
+  assert.equal(blocked.can_submit_for_approval, false);
+  assert.equal(blocked.approval_required, true);
+  assert.equal(blocked.write_executed, false);
+  assert.match(blocked.action_hash, /^sha256:[a-f0-9]{64}$/);
+});
+
+test('retail tools forward POST /api/retail-bridge/voice-tool when retailBridgeUrl is configured and enforce safety checks', async (t) => {
+  const received = [];
+  let nextResponse = {
+    ok: true,
+    mode: 'live_bridge',
+    status: 'DRAFT_PENDING_HUMAN_APPROVAL',
+    approval_required: true,
+    write_executed: false,
+    scenario_revision: 'live-rev-001',
+    action_hash: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+  };
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    received.push({ method: req.method, url: req.url, body: JSON.parse(raw) });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(nextResponse));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const forwarded = await executeTool(
+    'draft_replenishment_proposal',
+    { sku_id: 'SKU-OAT-1L', quantity_cases: 10, destination_store: 'demo-store-014', simulate_recall: false },
+    { retailBridgeUrl: baseUrl },
+  );
+  assert.equal(forwarded.ok, true);
+  assert.equal(forwarded.mode, 'live_bridge');
+  assert.equal(forwarded.write_executed, false);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].method, 'POST');
+  assert.equal(received[0].url, '/api/retail-bridge/voice-tool');
+  assert.deepEqual(received[0].body, {
+    tool: 'draft_replenishment_proposal',
+    arguments: {
+      sku_id: 'SKU-OAT-1L',
+      quantity_cases: 10,
+      destination_store: 'demo-store-014',
+      simulate_recall: false,
+    },
+  });
+
+  // Environment variable fallback also forwards cleanly.
+  const previousEnv = process.env.RETAIL_BRIDGE_URL;
+  process.env.RETAIL_BRIDGE_URL = baseUrl;
+  t.after(() => {
+    if (previousEnv === undefined) delete process.env.RETAIL_BRIDGE_URL;
+    else process.env.RETAIL_BRIDGE_URL = previousEnv;
+  });
+  const envForwarded = await executeTool('inspect_store_shelf', { sku_or_shelf: 'A3', scenario: 'normal' });
+  assert.equal(envForwarded.ok, true);
+  assert.equal(received.length, 2);
+  assert.equal(received[1].body.tool, 'inspect_store_shelf');
+
+  // Non-localhost plain HTTP bridge URLs fail closed.
+  const unsafe = await executeTool(
+    'inspect_store_shelf',
+    { sku_or_shelf: 'A3' },
+    { retailBridgeUrl: 'http://retail-bridge.example.com' },
+  );
+  assert.equal(unsafe.ok, false);
+  assert.equal(unsafe.error.code, 'unsafe_retail_bridge_url');
+
+  // Write-fence violation from a bridge response is rejected.
+  nextResponse = { ok: true, write_executed: true, approval_required: false };
+  const violation = await executeTool(
+    'draft_replenishment_proposal',
+    { sku_id: 'SKU-OAT-1L', quantity_cases: 5 },
+    { retailBridgeUrl: baseUrl },
+  );
+  assert.equal(violation.ok, false);
+  assert.equal(violation.error.code, 'write_fence_violation');
 });

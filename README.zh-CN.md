@@ -133,6 +133,7 @@ APP_DATA_DIR=/data
 - `APP_MODE`、`HOST`、`PORT`、`APP_DATA_DIR`：运行模式和数据位置。
 - `PUBLIC_ORIGIN`、`SETUP_TOKEN`：服务器部署需要的来源校验和初始化保护。
 - `MAX_SESSION_MINUTES`：服务端上限，允许 1–30；远程默认 10，本地默认 30。
+- `RETAIL_BRIDGE_URL`：可选的只读/仅草稿全渠道零售语音桥接地址（支持本机 `http://` 或远程 `https://`），供 `inspect_store_shelf`、`query_external_retail_signals`、`query_cross_org_inventory` 与 `draft_replenishment_proposal` 四个工具使用。配置后将通过 `POST <RETAIL_BRIDGE_URL>/api/retail-bridge/voice-tool` 转发；未配置时默认返回 `demo-store-014` 离线确定性样例数据，并强制执行写围栏（`write_executed: false`、`approval_required: true`）。
 
 服务端不会把完整 API Key 返回给浏览器。设置保存在应用数据目录下的 `settings.json` 中。为了让服务能够使用，Key 会以明文保存在这个私有文件中；在执行 POSIX 权限的平台上，文件会以 `0600` 模式创建。Windows 用户应使用账户文件系统权限保护应用数据目录，并让备份保持私密。
 

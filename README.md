@@ -134,6 +134,7 @@ Most users can leave `.env.example` alone and use the browser wizard. The variab
 - `APP_MODE`, `HOST`, `PORT`, `APP_DATA_DIR`: runtime mode and data location.
 - `PUBLIC_ORIGIN`, `SETUP_TOKEN`: required protections for a remote deployment.
 - `MAX_SESSION_MINUTES`: server ceiling, 1–30; remote default 10, local default 30.
+- `RETAIL_BRIDGE_URL`: optional base URL (localhost `http://` or remote `https://`) for the read-only / draft-only Omnichannel Retail voice tools (`inspect_store_shelf`, `query_external_retail_signals`, `query_cross_org_inventory`, `draft_replenishment_proposal`). When set, tool calls forward via `POST <RETAIL_BRIDGE_URL>/api/retail-bridge/voice-tool`; when unset, deterministic offline fixtures (`demo-store-014`) are returned with a hard write-fence (`write_executed: false`, `approval_required: true`).
 
 The server never sends a complete API key to the browser. Saved settings are kept in `settings.json` under the application data directory. The key is stored as plain text in that private file so the service can use it; the file is created with mode `0600` where the platform enforces POSIX modes. On Windows, protect the application data directory with the user account's filesystem permissions and keep backups private.
 
